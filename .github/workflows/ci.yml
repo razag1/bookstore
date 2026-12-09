@@ -42,3 +42,25 @@ jobs:
       - name: Clean Docker containers and volumes
         if: always()
         run: docker compose down --volumes
+
+
+  pythonanywhere-compatibility:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Poetry
+        run: python -m pip install poetry==2.5.2
+
+      - name: Install dependencies
+        run: poetry install --no-root
+
+      - name: Run Django tests
+        run: poetry run python manage.py test
