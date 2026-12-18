@@ -3,6 +3,7 @@ import hmac
 import json
 import logging
 import os
+from pathlib import Path
 import subprocess
 
 from django.http import (
@@ -71,6 +72,8 @@ def update_server(request):
             status=202,
         )
 
+    lock_file = Path.home() / ".bookstore-deploy.lock"
+
     try:
         result = subprocess.run(
             [
@@ -78,7 +81,7 @@ def update_server(request):
                 "-n",
                 "-E",
                 "75",
-                "/tmp/bookstore-deploy.lock",
+                str(lock_file),
                 "bash",
                 "/home/razag/bookstore/scripts/deploy.sh",
             ],
@@ -88,6 +91,7 @@ def update_server(request):
             timeout=45,
             check=False,
         )
+
     except subprocess.TimeoutExpired:
         logger.error("Deploy excedeu o tempo limite.")
         return JsonResponse({"status": "timeout"}, status=504)
