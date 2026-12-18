@@ -64,3 +64,70 @@ jobs:
 
       - name: Run Django tests
         run: poetry run python manage.py test
+
+
+  deploy:
+    name: Deploy PythonAnywhere
+    needs: [build, pythonanywhere-compatibility]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BOOKSTORE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: bookstore-pythonanywhere
+      cancel-in-progress: false
+
+    steps:
+      - name: Atualizar e recarregar a aplicacao
+        env:
+          WEBHOOK_SECRET: ${{ secrets.BOOKSTORE_WEBHOOK_SECRET }}
+          PA_API_TOKEN: ${{ secrets.PYTHONANYWHERE_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import urllib.request
+
+          payload = json.dumps({
+              "ref": "refs/heads/main",
+              "deleted": False,
+              "repository": {"full_name": "razag1/bookstore"},
+          }).encode("utf-8")
+
+          signature = "sha256=" + hmac.new(
+              os.environ["WEBHOOK_SECRET"].encode("utf-8"),
+              payload,
+              hashlib.sha256,
+          ).hexdigest()
+
+          request = urllib.request.Request(
+              "https://razag.pythonanywhere.com/update_server/",
+              data=payload,
+              headers={
+                  "Content-Type": "application/json",
+                  "X-GitHub-Event": "push",
+                  "X-Hub-Signature-256": signature,
+              },
+              method="POST",
+          )
+
+          with urllib.request.urlopen(request, timeout=65) as response:
+              result = json.load(response)
+              if result.get("status") != "deployed":
+                  raise RuntimeError(f"Deploy não concluído: {result}")
+
+          reload_request = urllib.request.Request(
+              "https://www.pythonanywhere.com/api/v0/user/razag/webapps/razag.pythonanywhere.com/reload/",
+              data=b"",
+              headers={
+                  "Authorization": "Token " + os.environ["PA_API_TOKEN"],
+              },
+              method="POST",
+          )
+
+          with urllib.request.urlopen(reload_request, timeout=30) as response:
+              if not 200 <= response.status < 300:
+                  raise RuntimeError("Falha ao recarregar a aplicação")
+
+          print("Atualização e reload solicitados com sucesso.")
+          PY
