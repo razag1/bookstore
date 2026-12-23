@@ -84,24 +84,49 @@ jobs:
           python - <<'PY'
           import hashlib
           import hmac
+          import http.client
           import json
           import os
           import urllib.error
           import urllib.request
 
-          def post(request, timeout, step):
+          # Valide antes de atualizar o servidor. Preserve os bytes do segredo HMAC.
+          api_token = os.environ.get("PA_API_TOKEN", "").strip()
+          if not os.environ.get("WEBHOOK_SECRET", "").strip() or not api_token:
+              raise SystemExit("Configuração de deploy incompleta.")
+          if not api_token.isascii() or not api_token.isprintable() or " " in api_token:
+              raise SystemExit("PYTHONANYWHERE_API_TOKEN inválido. Use apenas o token em uma linha.")
+
+          # Um redirecionamento para uma página de login não confirma um POST.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect)
+
+          def post(request, timeout, *, webhook=False):
+              step = "Webhook /update_server/" if webhook else "Reload do PythonAnywhere"
               try:
-                  return urllib.request.urlopen(request, timeout=timeout)
+                  with opener.open(request, timeout=timeout) as response:
+                      if not 200 <= response.status < 300:
+                          raise SystemExit(f"{step} falhou (HTTP {response.status}).")
+                      if webhook:
+                          if response.status != 200:
+                              raise SystemExit(f"Deploy não confirmado (HTTP {response.status}).")
+                          result = json.load(response)
+                          if not isinstance(result, dict) or result.get("status") != "deployed":
+                              raise SystemExit("Deploy não confirmado. Consulte o Error log no PythonAnywhere.")
               except urllib.error.HTTPError as exc:
                   message = f"{step} falhou (HTTP {exc.code})."
-                  if step == "Webhook /update_server/" and exc.code >= 500:
+                  if webhook and exc.code >= 500:
                       message += " Consulte Web > Error log no PythonAnywhere."
+                  elif not webhook and exc.code in (401, 403):
+                      message += " Verifique a autorização do token da API."
                   raise SystemExit(message) from None
-              except (urllib.error.URLError, TimeoutError):
+              except (OSError, http.client.HTTPException):
                   raise SystemExit(f"{step} falhou por conexão ou timeout.") from None
-
-          if not os.environ.get("WEBHOOK_SECRET") or not os.environ.get("PA_API_TOKEN"):
-              raise SystemExit("Configuração de deploy incompleta.")
+              except ValueError:
+                  raise SystemExit(f"{step} falhou por requisição ou resposta inválida.") from None
 
           payload = json.dumps({
               "ref": "refs/heads/main",
@@ -126,20 +151,15 @@ jobs:
           )
           request.add_unredirected_header("X-Hub-Signature-256", signature)
 
-          with post(request, 65, "Webhook /update_server/") as response:
-              if response.status != 200 or json.load(response).get("status") != "deployed":
-                  raise SystemExit("Deploy não confirmado. Consulte o Error log no PythonAnywhere.")
+          post(request, 65, webhook=True)
 
           reload_request = urllib.request.Request(
               "https://www.pythonanywhere.com/api/v0/user/razag/webapps/razag.pythonanywhere.com/reload/",
               data=b"",
               method="POST",
           )
-          reload_request.add_unredirected_header("Authorization", "Token " + os.environ["PA_API_TOKEN"])
-
-          with post(reload_request, 30, "Reload do PythonAnywhere") as response:
-              if not 200 <= response.status < 300:
-                  raise RuntimeError("Falha ao recarregar a aplicação")
+          reload_request.add_unredirected_header("Authorization", "Token " + api_token)
+          post(reload_request, 30)
 
           print("Atualização e reload solicitados com sucesso.")
           PY
