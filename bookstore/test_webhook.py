@@ -131,6 +131,8 @@ class WebhookTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "deployed")
         mock_run.assert_called_once()
+        self.assertNotIn("BOOKSTORE_WEBHOOK_SECRET", mock_run.call_args.kwargs["env"])
+        self.assertEqual(mock_run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
     @patch("bookstore.views.subprocess.run")
     def test_deploy_already_running(self, mock_run):
@@ -145,22 +147,63 @@ class WebhookTests(SimpleTestCase):
     @patch("bookstore.views.subprocess.run")
     def test_deploy_failure(self, mock_run):
         mock_run.return_value.returncode = 1
-        mock_run.return_value.stderr = "Falha simulada"
+        mock_run.return_value.stdout = b"Disk quota exceeded: private-output\xff"
+        mock_run.return_value.stderr = (
+            b"bookstore: git_pull\nbookstore: poetry\n" + self.secret.encode()
+        )
 
-        with patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}):
+        with (
+            patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}),
+            self.assertLogs("bookstore.views", level="ERROR") as logs,
+        ):
             response = self.send_webhook()
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json()["status"], "error")
+        self.assertEqual(response.json(), {"status": "error"})
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "Deploy falhou: etapa=poetry codigo=1 motivo=disk_quota",
+        )
+
+    @patch("bookstore.views.subprocess.run")
+    def test_flock_file_error_is_not_contention(self, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 66, b"", b"flock: cannot open lock file: Permission denied"
+        )
+        with (
+            patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}),
+            self.assertLogs("bookstore.views", level="ERROR") as logs,
+        ):
+            response = self.send_webhook()
+
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("etapa=flock/start codigo=66 motivo=permission", logs.output[0])
+
+    @patch("bookstore.views.subprocess.run")
+    def test_script_timeout(self, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 124, b"", b"bookstore: migrate\n"
+        )
+        with (
+            patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}),
+            self.assertLogs("bookstore.views", level="ERROR") as logs,
+        ):
+            response = self.send_webhook()
+
+        self.assertEqual(response.status_code, 504)
+        self.assertIn("etapa=migrate codigo=124", logs.output[0])
 
     @patch("bookstore.views.subprocess.run")
     def test_deploy_timeout(self, mock_run):
         mock_run.side_effect = subprocess.TimeoutExpired(
             cmd="flock",
-            timeout=45,
+            timeout=55,
         )
 
-        with patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}):
+        with (
+            patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}),
+            self.assertLogs("bookstore.views", level="ERROR"),
+        ):
             response = self.send_webhook()
 
         self.assertEqual(response.status_code, 504)
@@ -168,18 +211,23 @@ class WebhookTests(SimpleTestCase):
 
     @patch("bookstore.views.subprocess.run")
     def test_deploy_execution_error(self, mock_run):
-        mock_run.side_effect = OSError("Erro simulado")
+        mock_run.side_effect = OSError(11, self.secret)
 
-        with patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}):
+        with (
+            patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}),
+            self.assertLogs("bookstore.views", level="ERROR") as logs,
+        ):
             response = self.send_webhook()
 
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json()["status"], "error")
+        self.assertIn("errno=11", logs.output[0])
+        self.assertNotIn(self.secret, logs.output[0])
 
     @patch("bookstore.views.subprocess.run")
     def test_invalid_signature_never_runs_deploy(self, mock_run):
-        with patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}):
-            response = self.send_webhook(signature="sha256=invalid")
-
-        self.assertEqual(response.status_code, 403)
+        for signature in ("sha256=invalid", "sha256=inválida"):
+            with patch.dict(os.environ, {"BOOKSTORE_DEPLOY_ENABLED": "true"}):
+                response = self.send_webhook(signature=signature)
+            self.assertEqual(response.status_code, 403)
         mock_run.assert_not_called()

@@ -3,7 +3,7 @@ import hmac
 import json
 import logging
 import os
-from pathlib import Path
+import re
 import subprocess
 
 from django.http import (
@@ -16,6 +16,38 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 logger = logging.getLogger(__name__)
+
+
+def _log_deploy_failure(code, stdout, stderr):
+    # Git e Poetry podem incluir credenciais nas duas saídas. Registre só rótulos fixos.
+    stages = re.findall(
+        rb"^bookstore: (branch|git_pull|poetry|migrate|collectstatic)$",
+        stderr or b"",
+        re.MULTILINE,
+    )
+    stage = stages[-1].decode("ascii") if stages else "flock/start"
+    output = ((stdout or b"") + b"\n" + (stderr or b"")).lower()
+    reason = "timeout" if code in (124, "timeout") else "unknown"
+    for pattern, label in (
+        (b"permission denied", "permission"),
+        (b"no such file or directory", "missing_file"),
+        (b"no space left", "disk_full"),
+        (b"disk quota exceeded", "disk_quota"),
+        (b"resource temporarily unavailable", "resource_limit"),
+        (b"no locks available", "lock_unavailable"),
+        (b"could not resolve", "dns"),
+        (b"failed to connect", "connection"),
+        (b"proxy connect aborted", "proxy"),
+        (b"returned error: 403", "http_forbidden"),
+        (b"terminal prompts disabled", "git_auth"),
+        (b"authentication failed", "git_auth"),
+        (b"not possible to fast-forward", "git_diverged"),
+        (b"database is locked", "sqlite_busy"),
+    ):
+        if pattern in output:
+            reason = label
+            break
+    logger.error("Deploy falhou: etapa=%s codigo=%s motivo=%s", stage, code, reason)
 
 
 @csrf_exempt
@@ -37,7 +69,7 @@ def update_server(request):
         ).hexdigest()
     )
 
-    if not hmac.compare_digest(signature, expected_signature):
+    if not signature.isascii() or not hmac.compare_digest(signature, expected_signature):
         return HttpResponseForbidden("Assinatura inválida.")
 
     if request.headers.get("X-GitHub-Event") != "push":
@@ -72,40 +104,47 @@ def update_server(request):
             status=202,
         )
 
-    lock_file = Path.home() / ".bookstore-deploy.lock"
+    env = os.environ.copy()
+    env.pop("BOOKSTORE_WEBHOOK_SECRET", None)
 
     try:
         result = subprocess.run(
             [
-                "flock",
+                "/usr/bin/flock",
                 "-n",
                 "-E",
                 "75",
-                str(lock_file),
-                "bash",
+                "/home/razag/.bookstore-deploy.lock",
+                # Limite o grupo inteiro antes de liberar o lock.
+                "/usr/bin/timeout",
+                "-k",
+                "5s",
+                "45s",
+                "/bin/bash",
                 "/home/razag/bookstore/scripts/deploy.sh",
             ],
             cwd="/home/razag/bookstore",
+            env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            timeout=45,
+            timeout=55,
             check=False,
         )
 
-    except subprocess.TimeoutExpired:
-        logger.error("Deploy excedeu o tempo limite.")
+    except subprocess.TimeoutExpired as exc:
+        _log_deploy_failure("timeout", exc.stdout, exc.stderr)
         return JsonResponse({"status": "timeout"}, status=504)
-    except OSError:
-        logger.exception("Não foi possível iniciar o deploy.")
+    except OSError as exc:
+        logger.error("Não foi possível iniciar o deploy: errno=%s", exc.errno)
         return JsonResponse({"status": "error"}, status=500)
 
     if result.returncode == 75:
         return JsonResponse({"status": "already_running"}, status=409)
 
     if result.returncode != 0:
-        logger.error(
-            "Deploy falhou com código %s: %s", result.returncode, result.stderr[-1000:]
-        )
+        _log_deploy_failure(result.returncode, result.stdout, result.stderr)
+        if result.returncode == 124:
+            return JsonResponse({"status": "timeout"}, status=504)
         return JsonResponse({"status": "error"}, status=500)
 
     return JsonResponse({"status": "deployed"}, status=200)
